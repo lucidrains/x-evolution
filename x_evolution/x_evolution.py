@@ -181,7 +181,8 @@ class EvoStrategy(EvolutionStrategy):
         noise_scale_learning_rate = 1e-5,
         noise_scale_clamp_range: tuple[float, float] = (1e-3, 1e-1),
         use_optimizer = True,
-        optimizer_klass: type[Optimizer] | Callable = partial(SGD, nesterov = True, momentum = 0.1, weight_decay = 1e-2),
+        anchored_weight_decay_rate = 0.,  # Anchored Weight Decay (AWD) - pulls parameters toward their init snapshot
+        optimizer_klass: type[Optimizer] | Callable | None = None,
         optimizer_kwargs: dict = dict(),
         use_sigma_optimizer = True,
         sigma_optimizer_klass: type[Optimizer] | Callable = partial(SGD, nesterov = True, momentum = 0.1),
@@ -343,12 +344,33 @@ class EvoStrategy(EvolutionStrategy):
 
         self.rollout_fixed_seed = rollout_fixed_seed
 
+        # anchored weight decay (AWD, Schweighofer et al. 2026)
+
+        assert anchored_weight_decay_rate >= 0.
+
+        self.anchored_weight_decay_rate = anchored_weight_decay_rate
+
+        self.anchor_params = None
+
+        if anchored_weight_decay_rate > 0.:
+            self.anchor_params = {
+                name: named_parameters_dict[name].detach().clone()
+                for name in self.param_names_to_optimize
+            }
+
         # maybe use optimizer to update, allow for Adam
 
         self.use_optimizer = use_optimizer
+        self.optimizer = None
+
+        if not exists(optimizer_klass):
+            # AWD replaces weight decay toward zero, which erodes the checkpoint
+
+            weight_decay = 0. if anchored_weight_decay_rate > 0. else 1e-2
+            optimizer_klass = partial(SGD, nesterov = True, momentum = 0.1, weight_decay = weight_decay)
 
         if use_optimizer:
-            optim_params = [named_parameters_dict[name] for name in params_to_optimize]
+            optim_params = [named_parameters_dict[name] for name in self.param_names_to_optimize]
             self.optimizer = optimizer_klass(optim_params, lr = learning_rate, **optimizer_kwargs)
 
         self.use_sigma_optimizer = use_sigma_optimizer
@@ -383,6 +405,54 @@ class EvoStrategy(EvolutionStrategy):
 
         sigma_index = self.param_name_to_sigma_index[param_name]
         return self.sigmas[sigma_index]
+
+    @torch.no_grad()
+    def anchored_weight_decay_(self, param_names):
+        if not exists(self.anchor_params) or self.anchored_weight_decay_rate <= 0.:
+            return
+
+        named_params = dict(self.model.named_parameters())
+        lr = self.optimizer.param_groups[0]['lr'] if exists(self.optimizer) else self.learning_rate
+        decay_rate = lr * self.anchored_weight_decay_rate
+
+        for name in param_names:
+            param = named_params[name]
+            anchor = self.anchor_params.get(name)
+
+            if not exists(anchor):
+                self.anchor_params[name] = param.detach().clone()
+                continue
+
+            if anchor.device != param.device:
+                anchor = anchor.to(param.device)
+                self.anchor_params[name] = anchor
+
+            param.lerp_(anchor, decay_rate)
+
+    @torch.no_grad()
+    def set_init_anchor_(self, model_or_state = None):
+        # anchor to a module, state dict, or the current weights
+
+        named_params = dict(self.model.named_parameters())
+
+        if not exists(model_or_state):
+            state = named_params
+        elif isinstance(model_or_state, Module):
+            state = model_or_state.state_dict()
+        else:
+            state = model_or_state
+
+        names = self.param_names_to_optimize if not exists(self.anchor_params) else self.anchor_params
+
+        self.anchor_params = {
+            name: state[name].detach().clone().to(named_params[name].device)
+            for name in names
+        }
+
+    def reanchor_(self):
+        # adopt current weights as anchor after interleaving with policy gradient training
+
+        self.set_init_anchor_()
 
     @torch.inference_mode()
     def evolve_(
@@ -419,6 +489,15 @@ class EvoStrategy(EvolutionStrategy):
             weights = fitnesses
 
         weights /= self.noise_population_size * (2. if self.mirror_sampling else 1.)
+
+        # anchored weight decay, before the optimizer / weight update
+
+        active_names = self.param_names_to_optimize
+
+        if exists(scoped_names):
+            active_names = [name for name in active_names if name in scoped_names]
+
+        self.anchored_weight_decay_(active_names)
 
         # update one seed at a time for enabling evolutionary strategy for large models
 

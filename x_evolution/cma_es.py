@@ -50,7 +50,8 @@ class _CMAState:
         population_size,
         noise_scale,
         noise_dtype,
-        sigma_clamp_range
+        sigma_clamp_range,
+        anchored_weight_decay_rate = 0.
     ):
         self.strategy = strategy
         self.param_names = sorted(param_names)
@@ -61,6 +62,7 @@ class _CMAState:
         self.sep_cma = sep_cma
         self.noise_dtype = noise_dtype
         self.sigma_clamp_range = sigma_clamp_range
+        self.anchored_weight_decay_rate = anchored_weight_decay_rate
 
         self.dim = 0
         self.param_slices = dict()
@@ -77,6 +79,14 @@ class _CMAState:
             name: strategy._named_parameters[name].detach().clone()
             for name in self.param_names
         }
+
+        self.anchor_params = None
+
+        if anchored_weight_decay_rate > 0.:
+            self.anchor_params = {
+                name: param.clone()
+                for name, param in self.base_params.items()
+            }
 
         self.mean = torch.zeros(self.dim, device = device)
         self.C = torch.ones(self.dim, device = device) if sep_cma else torch.eye(self.dim, device = device)
@@ -283,12 +293,23 @@ class _CMAState:
         self.generation = generation
 
     @torch.no_grad()
+    def add_to_base_(self, name, delta):
+        base = self.base_params[name]
+
+        # AWD toward the init snapshot (Schweighofer et al. 2026)
+
+        if self.anchored_weight_decay_rate > 0.:
+            base.lerp_(self.anchor_params[name].to(base.device), self.anchored_weight_decay_rate)
+
+        base.add_(delta.to(base.device))
+
+    @torch.no_grad()
     def commit_(self):
         if not exists(self._update):
             return
 
         for name, delta in self._update.items():
-            self.base_params[name].add_(delta.to(self.base_params[name].device))
+            self.add_to_base_(name, delta)
 
         self._update = None
         self.mean.zero_()
@@ -299,11 +320,35 @@ class _CMAState:
         deltas = self.decode_(self.mean)
 
         for name, delta in deltas.items():
-            base = self.base_params[name]
-            base.add_(delta.to(base.device))
+            self.add_to_base_(name, delta)
 
         self.mean.zero_()
         self.set_model_to_(self.mean)
+
+    @torch.no_grad()
+    def set_init_anchor_(self, model_or_state = None):
+        # anchor to a module, state dict, or the current weights
+
+        if not exists(model_or_state):
+            state = self.strategy._named_parameters
+        elif isinstance(model_or_state, Module):
+            state = model_or_state.state_dict()
+        else:
+            state = model_or_state
+
+        self.anchor_params = {
+            name: state[name].detach().clone().to(self.base_params[name].device)
+            for name in self.param_names
+        }
+
+    @torch.no_grad()
+    def reanchor_(self):
+        self.set_init_anchor_()
+
+        for name in self.param_names:
+            self.base_params[name] = self.anchor_params[name].clone()
+
+        self.mean.zero_()
 
 class CMAEvoStrategy(EvolutionStrategy):
 
@@ -320,6 +365,7 @@ class CMAEvoStrategy(EvolutionStrategy):
         lora_rank: int | None = 1,
         freeze_base = True,
         merge_every: int | None = None,  # fold mean into base every n generations
+        anchored_weight_decay_rate = 0.,  # Anchored Weight Decay (AWD) - pulls the base toward its init snapshot
         mirror_sampling = True,
         sep_cma = False,  # diagonal covariance: O(dim) memory, no eigendecomposition
         params_to_optimize: dict[str, ParametersToOptimize] | ParametersToOptimize | None = None,
@@ -444,6 +490,9 @@ class CMAEvoStrategy(EvolutionStrategy):
             assert freeze_base, 'merge_every requires freeze_base=True'
             assert merge_every >= 1, 'merge_every must be >= 1'
 
+        if anchored_weight_decay_rate > 0.:
+            assert not freeze_base or exists(merge_every), 'AWD requires base updates: set freeze_base=False or merge_every'
+
         assert not (mirror_sampling and not freeze_base and exists(lora_rank)), 'mirror sampling is incompatible with freeze_base=False and a low-rank adapter; pass mirror_sampling=False or freeze_base=True'
 
         self._mirror_sampling = mirror_sampling
@@ -452,6 +501,9 @@ class CMAEvoStrategy(EvolutionStrategy):
         self.cma_device = torch.device(cma_device)
 
         assert 0. < sigma_clamp_range[0] < sigma_clamp_range[1]
+        assert anchored_weight_decay_rate >= 0.
+
+        self.anchored_weight_decay_rate = anchored_weight_decay_rate
 
         # states are created lazily per parameter subset / scope
 
@@ -527,10 +579,21 @@ class CMAEvoStrategy(EvolutionStrategy):
                 population_size = self.population_size,
                 noise_scale = self.noise_scale,
                 noise_dtype = self.noise_dtype,
-                sigma_clamp_range = self.sigma_clamp_range
+                sigma_clamp_range = self.sigma_clamp_range,
+                anchored_weight_decay_rate = self.anchored_weight_decay_rate
             )
 
         return self._states[names]
+
+    @torch.no_grad()
+    def set_init_anchor_(self, model_or_state = None):
+        for state in self._states.values():
+            state.set_init_anchor_(model_or_state)
+
+    @torch.no_grad()
+    def reanchor_(self):
+        for state in self._states.values():
+            state.reanchor_()
 
     def to_cma_device_(self):
         for state in self._states.values():

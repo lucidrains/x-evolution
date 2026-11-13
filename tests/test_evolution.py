@@ -809,3 +809,130 @@ def test_cma_scopes():
 
     fitnesses = cma(num_generations = 1)
     assert fitnesses.shape[-1] == 2
+
+
+@param('use_optimizer', (True, False))
+def test_evo_strat_awd_prevents_nullspace_drift(use_optimizer, tmp_path):
+    from functools import partial
+
+    from torch.optim import SGD
+
+    from x_evolution.x_evolution import EvoStrategy
+
+    # w_null is unused by the reward, so any drift is pure forgetting
+
+    class PretrainedNullspaceModel(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.w_signal = nn.Parameter(torch.zeros(4))
+            self.w_null = nn.Parameter(torch.full((32,), 5.0))
+
+        def forward(self):
+            return -((self.w_signal - 1.0) ** 2).mean()
+
+    def train(awd_rate, name):
+        torch.manual_seed(42)
+        model = PretrainedNullspaceModel()
+
+        evo_strat = EvoStrategy(
+            model,
+            environment = lambda m: m(),
+            num_generations = 40,
+            noise_population_size = 16,
+            learning_rate = 5e-3,
+            noise_scale = 5e-2,
+            use_optimizer = use_optimizer,
+            anchored_weight_decay_rate = awd_rate,
+            optimizer_klass = partial(SGD, nesterov = True, momentum = 0.1),
+            cpu = True,
+            verbose = False,
+            checkpoint_path = str(tmp_path / name)
+        )
+        evo_strat()
+        return model, evo_strat
+
+    unanchored, _ = train(0., 'unanchored')
+    anchored, evo_strat = train(5., 'anchored')
+
+    assert set(evo_strat.anchor_params) == {'w_signal', 'w_null'}
+    assert torch.allclose(evo_strat.anchor_params['w_null'], torch.full((32,), 5.0))
+
+    # signal improves while the anchored nullspace stays near the checkpoint
+
+    assert (anchored.w_signal - 1.0).norm().item() < 0.85
+    assert (anchored.w_null - 5.0).norm().item() < (unanchored.w_null - 5.0).norm().item() * 0.7
+
+    # after an external update, reanchor adopts the new weights
+
+    with torch.no_grad():
+        anchored.w_null.fill_(-3.0)
+
+    evo_strat.reanchor_()
+    evo_strat(num_generations = 10)
+    assert (anchored.w_null - (-3.0)).norm().item() < 1.0
+
+    # set_init_anchor_ accepts an explicit state dict or module
+
+    evo_strat.set_init_anchor_({'w_signal': torch.zeros(4), 'w_null': torch.full((32,), 1.0)})
+    assert torch.allclose(evo_strat.anchor_params['w_null'], torch.full((32,), 1.0))
+
+    anchor_model = PretrainedNullspaceModel()
+
+    with torch.no_grad():
+        anchor_model.w_null.fill_(2.0)
+
+    evo_strat.set_init_anchor_(anchor_model)
+    assert torch.allclose(evo_strat.anchor_params['w_null'], torch.full((32,), 2.0))
+
+
+def test_cma_awd_and_reanchor(tmp_path):
+    torch.manual_seed(0)
+
+    class TwoMatrixModel(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.w_signal = nn.Parameter(torch.zeros(3, 3))
+            self.w_null = nn.Parameter(torch.full((4, 4), 3.0))
+
+    def train(awd_rate, name):
+        model = TwoMatrixModel()
+
+        cma = CMAEvoStrategy(
+            model,
+            environment = lambda m: -((m.w_signal - 0.5) ** 2).mean(),
+            num_generations = 25,
+            population_size = 12,
+            noise_scale = 1e-1,
+            lora_rank = None,
+            freeze_base = False,
+            mirror_sampling = False,
+            anchored_weight_decay_rate = awd_rate,
+            cpu = True,
+            verbose = False,
+            checkpoint_path = str(tmp_path / name)
+        )
+        cma()
+        return model, cma
+
+    model_unanchored, _ = train(0., 'unanchored')
+    model_anchored, cma = train(0.25, 'anchored')
+
+    assert torch.allclose(cma.default_state.anchor_params['w_null'], torch.full((4, 4), 3.0))
+    assert (model_anchored.w_signal - 0.5).norm().item() < (torch.zeros(3, 3) - 0.5).norm().item() * 0.5
+    assert (model_anchored.w_null - 3.0).norm().item() < (model_unanchored.w_null - 3.0).norm().item()
+
+    # after an external update, reanchor adopts the new weights
+
+    with torch.no_grad():
+        model_anchored.w_null.fill_(-2.0)
+
+    cma.reanchor_()
+    assert torch.allclose(cma.default_state.anchor_params['w_null'], torch.full((4, 4), -2.0))
+
+    cma(num_generations = 5)
+    assert (model_anchored.w_null - (-2.0)).norm().item() < 1.0
+
+    # set a new init anchor explicitly from a state dict
+
+    cma.set_init_anchor_({'w_signal': torch.zeros(3, 3), 'w_null': torch.full((4, 4), 1.0)})
+    assert torch.allclose(cma.default_state.anchor_params['w_null'], torch.full((4, 4), 1.0))
