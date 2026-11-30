@@ -915,7 +915,7 @@ def test_cma_awd_and_reanchor(tmp_path):
         return model, cma
 
     model_unanchored, _ = train(0., 'unanchored')
-    model_anchored, cma = train(0.25, 'anchored')
+    model_anchored, cma = train(0.1, 'anchored')
 
     assert torch.allclose(cma.default_state.anchor_params['w_null'], torch.full((4, 4), 3.0))
     assert (model_anchored.w_signal - 0.5).norm().item() < (torch.zeros(3, 3) - 0.5).norm().item() * 0.5

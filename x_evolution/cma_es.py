@@ -9,13 +9,13 @@ from typing import Any
 import torch
 from accelerate import Accelerator
 from beartype import beartype
+from einops import einsum, rearrange
 from torch import Tensor, arange, randint, tensor
 from torch.nn import Module, ModuleList
 from torch_einops_utils import (
     batched_index_select,
     cast_item,
     dict_add,
-    safe_cat,
     safe_stack,
     tree_map_tensor_to_device,
 )
@@ -90,6 +90,8 @@ class _CMAState:
 
         self.mean = torch.zeros(self.dim, device = device)
         self.C = torch.ones(self.dim, device = device) if sep_cma else torch.eye(self.dim, device = device)
+        self.B = None if sep_cma else torch.eye(self.dim, device = device)
+        self.D = None if sep_cma else torch.ones(self.dim, device = device)
         self.pc = torch.zeros(self.dim, device = device)
         self.ps = torch.zeros(self.dim, device = device)
 
@@ -125,6 +127,9 @@ class _CMAState:
         self.sigma = sqrt(noise_scale) if exists(lora_rank) else noise_scale
 
         self.generation = 0
+        self._eigen_generation = 0
+        c_cov = self.c_1 + self.c_mu
+        self.eigen_interval = max(1, int(1. / (10. * dim * c_cov))) if (not sep_cma and c_cov > 0.) else 1
         self._update = None
 
     @property
@@ -145,10 +150,23 @@ class _CMAState:
 
     def to_device_(self):
         state = dict(mean = self.mean, C = self.C, pc = self.pc, ps = self.ps, weights = self.weights)
+
+        if not self.sep_cma:
+            state['B'] = self.B
+            state['D'] = self.D
+
         state = tree_map_tensor_to_device(state, self.strategy.cma_device)
 
         for name, value in state.items():
             setattr(self, name, value)
+
+    @torch.no_grad()
+    def _update_eigensystem_(self):
+        C = 0.5 * (self.C + self.C.T)
+        eigenvalues, eigenvectors = torch.linalg.eigh(C)
+        self.D.copy_(eigenvalues.clamp(min = 1e-14).sqrt())
+        self.B.copy_(eigenvectors)
+        self._eigen_generation = self.generation
 
     @torch.no_grad()
     def decode_(self, vec):
@@ -161,11 +179,11 @@ class _CMAState:
 
             if exists(self.lora_rank):
                 r = self.lora_rank
-                b = param_vec[:m * r].reshape(m, r)
-                a = param_vec[m * r:].reshape(r, n)
-                delta = (b @ a) / sqrt(r)
+                b = rearrange(param_vec[:m * r], '(m r) -> m r', m = m, r = r)
+                a = rearrange(param_vec[m * r:], '(r n) -> r n', r = r, n = n)
+                delta = einsum(b, a, 'm r, r n -> m n') / sqrt(r)
             else:
-                delta = param_vec.reshape(m, n)
+                delta = rearrange(param_vec, '(m n) -> m n', m = m, n = n)
 
             deltas[name] = delta
 
@@ -200,19 +218,16 @@ class _CMAState:
             assert (num_samples % 2) == 0
             half = num_samples // 2
             z_half = self.sample_noise_((half, self.dim), generator)
-            z = safe_cat((z_half, -z_half), dim = 0)
+            z = rearrange([z_half, -z_half], 'two h d -> (h two) d')
         else:
             z = self.sample_noise_((num_samples, self.dim), generator)
 
         if self.sep_cma:
             y = z * self.C.sqrt()
         else:
-            # eigen decomposition of C = B diag(d ** 2) B^T
+            # C = B diag(D ** 2) B^T, cached and refreshed every eigen_interval generations
 
-            C = 0.5 * (self.C + self.C.T)
-            eigenvalues, eigenvectors = torch.linalg.eigh(C)
-            eigenvalues = eigenvalues.clamp(min = 1e-14)
-            y = (z * eigenvalues.sqrt()) @ eigenvectors.T
+            y = einsum(z * self.D, self.B, 'n k, d k -> n d')
 
         x = self.mean + self.sigma * y
 
@@ -232,16 +247,17 @@ class _CMAState:
         y_selected = batched_index_select(y, selected, dim = 0)
         z_selected = batched_index_select(z, selected, dim = 0)
 
-        y_mean = (weights[:, None] * y_selected).sum(dim = 0)
-        z_mean = (weights[:, None] * z_selected).sum(dim = 0)
+        y_mean = einsum(weights, y_selected, 'p, p d -> d')
+        z_mean = einsum(weights, z_selected.to(weights.dtype), 'p, p k -> k')
 
         # mean shift in factor space
 
         new_mean = self.mean + self.sigma * y_mean
 
-        # sigma path
+        # sigma path: C^{-1/2} y_w = B z_w (coordinate space, invariant to eigenvector sign flips)
 
-        ps = (1. - self.c_sigma) * self.ps + sqrt(self.c_sigma * (2. - self.c_sigma) * self.mu_eff) * z_mean
+        z_step = z_mean if self.sep_cma else einsum(self.B, z_mean, 'd k, k -> d')
+        ps = (1. - self.c_sigma) * self.ps + sqrt(self.c_sigma * (2. - self.c_sigma) * self.mu_eff) * z_step
         ps_norm = cast_item(ps.norm())
 
         self.ps.copy_(ps)
@@ -258,18 +274,21 @@ class _CMAState:
         self.pc.copy_(pc)
 
         if self.sep_cma:
-            C = (
-                (1. - self.c_1 - self.c_mu) * self.C
-                + self.c_1 * (pc.square() + (1. - h_sigma) * self.c_c * (2. - self.c_c) * self.C)
-                + self.c_mu * (weights[:, None] * y_selected.square()).sum(dim = 0)
-            )
-            self.C.copy_(C)
-        else:
-            rank_mu = (weights[:, None] * y_selected).T @ y_selected
+            rank_mu = einsum(weights, y_selected.square(), 'p, p d -> d')
 
             C = (
                 (1. - self.c_1 - self.c_mu) * self.C
-                + self.c_1 * (torch.outer(pc, pc) + (1. - h_sigma) * self.c_c * (2. - self.c_c) * self.C)
+                + self.c_1 * (pc.square() + (1. - h_sigma) * self.c_c * (2. - self.c_c) * self.C)
+                + self.c_mu * rank_mu
+            )
+            self.C.copy_(C.clamp(min = 1e-14))
+        else:
+            rank_one = einsum(pc, pc, 'i, j -> i j')
+            rank_mu = einsum(weights, y_selected, y_selected, 'p, p i, p j -> i j')
+
+            C = (
+                (1. - self.c_1 - self.c_mu) * self.C
+                + self.c_1 * (rank_one + (1. - h_sigma) * self.c_c * (2. - self.c_c) * self.C)
                 + self.c_mu * rank_mu
             )
             self.C.copy_(0.5 * (C + C.T))
@@ -291,6 +310,9 @@ class _CMAState:
         self.sigma = min(max(self.sigma, min_sigma), max_sigma)
 
         self.generation = generation
+
+        if not self.sep_cma and (self.generation - self._eigen_generation) >= self.eigen_interval:
+            self._update_eigensystem_()
 
     @torch.no_grad()
     def add_to_base_(self, name, delta):
