@@ -124,6 +124,7 @@ def main(
     fitness_to_weighted_factor = 'normalize',
     noise_population_size = 50,
     noise_scale = 1e-2,
+    covariance = None,                  # full | sep | lm
     sep_cma = False,
     num_generations = 50_000,
     env_repeats = 2,
@@ -185,6 +186,7 @@ def main(
             num_generations = num_generations,
             population_size = noise_population_size * 2,
             mirror_sampling = False,
+            covariance = covariance,
             sep_cma = sep_cma,
             noise_scale = noise_scale,
             lora_rank = 1,

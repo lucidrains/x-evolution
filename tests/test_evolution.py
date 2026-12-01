@@ -936,3 +936,156 @@ def test_cma_awd_and_reanchor(tmp_path):
 
     cma.set_init_anchor_({'w_signal': torch.zeros(3, 3), 'w_null': torch.full((4, 4), 1.0)})
     assert torch.allclose(cma.default_state.anchor_params['w_null'], torch.full((4, 4), 1.0))
+
+
+def test_cma_lm_dimension_and_validation(tmp_path):
+    from math import log
+
+    model = MLP(2, 32, 3)
+
+    cma = CMAEvoStrategy(
+        model,
+        environment = lambda m: 0.,
+        num_generations = 1,
+        lora_rank = 1,
+        covariance = 'lm',
+        cpu = True,
+        verbose = False,
+        checkpoint_path = str(tmp_path)
+    )
+
+    expected_m = 4 + int(3. * log(69))
+    assert cma.dim == 69
+    assert cma.covariance == 'lm'
+    assert not cma.sep_cma
+    assert cma.C.shape == (expected_m, 69)
+    assert cma.covariance_numel == expected_m * 69
+
+    cma_custom = CMAEvoStrategy(
+        model,
+        environment = lambda m: 0.,
+        num_generations = 1,
+        lora_rank = 1,
+        covariance = 'lm',
+        lm_num_paths = 6,
+        cpu = True,
+        verbose = False,
+        checkpoint_path = str(tmp_path)
+    )
+    assert cma_custom.C.shape == (6, 69)
+    assert cma_custom.covariance_numel == 6 * 69
+
+    with pytest.raises(AssertionError):
+        CMAEvoStrategy(
+            model,
+            environment = lambda m: 0.,
+            num_generations = 1,
+            covariance = 'lm',
+            sep_cma = True,
+            cpu = True,
+            verbose = False,
+            checkpoint_path = str(tmp_path)
+        )
+
+
+@param('freeze_base', (True, False))
+def test_cma_lm_recovers_rank1(freeze_base, tmp_path):
+    torch.manual_seed(0)
+
+    model = nn.Linear(6, 4, bias = False)
+    base = model.weight.detach().clone()
+    teacher = base + torch.randn(4, 1) @ torch.randn(1, 6)
+
+    def environment(m):
+        return -((m.weight - teacher) ** 2).mean()
+
+    cma = CMAEvoStrategy(
+        model,
+        environment = environment,
+        num_generations = 140,
+        population_size = 16,
+        noise_scale = 1e-1,
+        lora_rank = 1,
+        freeze_base = freeze_base,
+        mirror_sampling = freeze_base,
+        covariance = 'lm',
+        cpu = True,
+        verbose = False,
+        checkpoint_path = str(tmp_path)
+    )
+
+    initial_distance = (model.weight - teacher).norm().item()
+
+    cma()
+
+    final_distance = (model.weight - teacher).norm().item()
+
+    assert final_distance < initial_distance * 5e-2
+
+
+@param('noise_dtype', (torch.float16, torch.int8))
+def test_cma_lm_quantized_noise(noise_dtype, tmp_path):
+    torch.manual_seed(0)
+
+    model = nn.Linear(4, 3, bias = False)
+    base = model.weight.detach().clone()
+    teacher = base + torch.randn(3, 1) @ torch.randn(1, 4)
+
+    def environment(m):
+        return -((m.weight - teacher) ** 2).mean()
+
+    cma = CMAEvoStrategy(
+        model,
+        environment = environment,
+        num_generations = 80,
+        population_size = 12,
+        noise_scale = 1e-1,
+        noise_dtype = noise_dtype,
+        lora_rank = 1,
+        covariance = 'lm',
+        cpu = True,
+        verbose = False,
+        checkpoint_path = str(tmp_path)
+    )
+
+    initial_distance = (model.weight - teacher).norm().item()
+    cma()
+    final_distance = (model.weight - teacher).norm().item()
+
+    assert final_distance < initial_distance * 1e-1
+
+
+def test_cma_lm_rotated_quadratic(tmp_path):
+    torch.manual_seed(0)
+
+    dim = 16
+    Q, _ = torch.linalg.qr(torch.randn(dim, dim))
+    scales = torch.logspace(0., 3., dim)
+
+    model = nn.Linear(dim, 1, bias = False)
+    with torch.no_grad():
+        model.weight.fill_(2.0)
+
+    def environment(m):
+        z = m.weight[0] @ Q
+        return -(z.square() * scales).sum()
+
+    init_loss = -environment(model).item()
+
+    cma = CMAEvoStrategy(
+        model,
+        environment = environment,
+        num_generations = 150,
+        population_size = 14,
+        noise_scale = 1.0,
+        lora_rank = None,
+        covariance = 'lm',
+        cpu = True,
+        verbose = False,
+        checkpoint_path = str(tmp_path)
+    )
+
+    cma()
+
+    final_loss = -environment(model).item()
+    assert final_loss < init_loss * 1e-3

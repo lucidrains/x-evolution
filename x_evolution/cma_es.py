@@ -4,7 +4,7 @@ from collections.abc import Callable
 from functools import reduce
 from math import ceil, exp, log, sqrt
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import torch
 from accelerate import Accelerator
@@ -37,6 +37,216 @@ from x_evolution.x_evolution import (
 # rank r on an (m, n) weight -> r * (m + n) dims, covariance (r * (m + n)) ** 2
 # rank 1 -> (m + n) ** 2 instead of (m * n) ** 2
 
+# helpers
+
+CovarianceType = Literal['full', 'sep', 'lm']
+
+def param_dim(shape: tuple[int, int], lora_rank: int | None) -> int:
+    m, n = shape
+    return lora_rank * (m + n) if exists(lora_rank) else m * n
+
+def cma_learning_rates(dim: int, mu_eff: float) -> tuple[float, float, float]:
+    c_c = (4. + mu_eff / dim) / (dim + 4. + 2. * mu_eff / dim)
+    c_1 = 2. / ((dim + 1.3) ** 2 + mu_eff)
+    c_mu = min(1. - c_1, 2. * (mu_eff - 2. + 1. / mu_eff) / ((dim + 2.) ** 2 + mu_eff))
+    return c_c, c_1, c_mu
+
+def _move_attrs_to_device_(obj, attr_names: tuple[str, ...], device):
+    state = {name: getattr(obj, name) for name in attr_names if exists(getattr(obj, name))}
+    state = tree_map_tensor_to_device(state, device)
+
+    for name, value in state.items():
+        setattr(obj, name, value)
+
+# covariance
+
+class _Covariance:
+    tensor_names: tuple[str, ...] = ()
+    B: Tensor | None = None
+    D: Tensor | None = None
+
+    def __init__(self, dim: int, mu_eff: float, population_size: int, device, **kwargs):
+        self.dim = dim
+        self.mu_eff = mu_eff
+        self.c_sigma = (mu_eff + 2.) / (dim + mu_eff + 5.)
+
+    @property
+    def numel(self) -> int:
+        raise NotImplementedError
+
+    def to_device_(self, device):
+        _move_attrs_to_device_(self, self.tensor_names, device)
+
+    def transform(self, z: Tensor, generation: int) -> Tensor:
+        raise NotImplementedError
+
+    def z_step(self, z_mean: Tensor) -> Tensor:
+        return z_mean
+
+    def update_(self, y_selected: Tensor, y_mean: Tensor, z_mean: Tensor, weights: Tensor, h_sigma: float, generation: int):
+        raise NotImplementedError
+
+class _FullCovariance(_Covariance):
+    # Hansen & Ostermeier (2001) - full covariance, O(d^2) memory, O(d^3) eigh
+
+    tensor_names = ('C', 'B', 'D', 'pc')
+
+    def __init__(self, dim: int, mu_eff: float, population_size: int, device, **kwargs):
+        super().__init__(dim, mu_eff, population_size, device)
+
+        self.C = torch.eye(dim, device = device)
+        self.B = torch.eye(dim, device = device)
+        self.D = torch.ones(dim, device = device)
+        self.pc = torch.zeros(dim, device = device)
+
+        self.c_c, self.c_1, self.c_mu = cma_learning_rates(dim, mu_eff)
+
+        c_cov = self.c_1 + self.c_mu
+        self.eigen_interval = max(1, int(1. / (10. * dim * c_cov))) if c_cov > 0. else 1
+        self._eigen_generation = 0
+
+    @property
+    def numel(self) -> int:
+        return self.dim ** 2
+
+    @torch.no_grad()
+    def _update_eigensystem_(self, generation: int):
+        C = 0.5 * (self.C + self.C.T)
+        eigenvalues, eigenvectors = torch.linalg.eigh(C)
+        self.D.copy_(eigenvalues.clamp(min = 1e-14).sqrt())
+        self.B.copy_(eigenvectors)
+        self._eigen_generation = generation
+
+    @torch.no_grad()
+    def transform(self, z: Tensor, generation: int) -> Tensor:
+        # C = B diag(D ** 2) B^T, cached and refreshed every eigen_interval generations
+
+        return einsum(z * self.D, self.B, 'n k, d k -> n d')
+
+    @torch.no_grad()
+    def z_step(self, z_mean: Tensor) -> Tensor:
+        # C^{-1/2} y_w = B z_w (coordinate space, invariant to eigenvector sign flips)
+
+        return einsum(self.B, z_mean, 'd k, k -> d')
+
+    @torch.no_grad()
+    def update_(self, y_selected, y_mean, z_mean, weights, h_sigma, generation):
+        pc = (1. - self.c_c) * self.pc + h_sigma * sqrt(self.c_c * (2. - self.c_c) * self.mu_eff) * y_mean
+        self.pc.copy_(pc)
+
+        rank_one = einsum(pc, pc, 'i, j -> i j')
+        rank_mu = einsum(weights, y_selected, y_selected, 'p, p i, p j -> i j')
+
+        C = (
+            (1. - self.c_1 - self.c_mu) * self.C
+            + self.c_1 * (rank_one + (1. - h_sigma) * self.c_c * (2. - self.c_c) * self.C)
+            + self.c_mu * rank_mu
+        )
+        self.C.copy_(0.5 * (C + C.T))
+
+        if (generation - self._eigen_generation) >= self.eigen_interval:
+            self._update_eigensystem_(generation)
+
+class _SepCovariance(_Covariance):
+    # Ros & Hansen (2008) - diagonal covariance, O(d) memory and time
+
+    tensor_names = ('C', 'pc')
+
+    def __init__(self, dim: int, mu_eff: float, population_size: int, device, **kwargs):
+        super().__init__(dim, mu_eff, population_size, device)
+
+        self.C = torch.ones(dim, device = device)
+        self.pc = torch.zeros(dim, device = device)
+
+        self.c_c, c_1, c_mu = cma_learning_rates(dim, mu_eff)
+
+        scale = (dim + 1.5) / 3.
+        self.c_1 = min(1., c_1 * scale)
+        self.c_mu = min(1. - self.c_1, c_mu * scale)
+
+    @property
+    def numel(self) -> int:
+        return self.dim
+
+    @torch.no_grad()
+    def transform(self, z: Tensor, generation: int) -> Tensor:
+        return z * self.C.sqrt()
+
+    @torch.no_grad()
+    def update_(self, y_selected, y_mean, z_mean, weights, h_sigma, generation):
+        pc = (1. - self.c_c) * self.pc + h_sigma * sqrt(self.c_c * (2. - self.c_c) * self.mu_eff) * y_mean
+        self.pc.copy_(pc)
+
+        rank_mu = einsum(weights, y_selected.square(), 'p, p d -> d')
+
+        C = (
+            (1. - self.c_1 - self.c_mu) * self.C
+            + self.c_1 * (pc.square() + (1. - h_sigma) * self.c_c * (2. - self.c_c) * self.C)
+            + self.c_mu * rank_mu
+        )
+        self.C.copy_(C.clamp(min = 1e-14))
+
+class _LMCovariance(_Covariance):
+    # Loshchilov et al. (2019) - limited-memory matrix adaptation, O(d log d), rotation invariant, no eigh
+
+    tensor_names = ('paths', 'c_c', 'sqrt_cc')
+
+    def __init__(self, dim: int, mu_eff: float, population_size: int, device, lm_num_paths: int | None = None, **kwargs):
+        super().__init__(dim, mu_eff, population_size, device)
+
+        self.num_paths = default(lm_num_paths, 4 + int(3. * log(max(dim, 2))))
+        assert self.num_paths >= 1, 'lm_num_paths must be >= 1'
+
+        # matches 2 * lam / dim at high dim, bounded < 1 for large pop
+
+        self.c_sigma = (2. * population_size) / (dim + 2. * population_size)
+
+        # multi-timescale evolution paths
+
+        self.paths = torch.zeros((self.num_paths, dim), device = device)
+
+        idx = arange(self.num_paths, dtype = torch.float32, device = device)
+        self.c_d = [min(0.99, 1. / ((1.5 ** j) * dim)) for j in range(self.num_paths)]
+        self.c_c = (population_size / ((4. ** idx) * dim)).clamp(max = 0.99)
+        self.sqrt_cc = (mu_eff * self.c_c * (2. - self.c_c)).sqrt()
+
+    @property
+    def C(self) -> Tensor:
+        return self.paths
+
+    @property
+    def pc(self) -> Tensor:
+        return self.paths
+
+    @property
+    def numel(self) -> int:
+        return self.num_paths * self.dim
+
+    @torch.no_grad()
+    def transform(self, z: Tensor, generation: int) -> Tensor:
+        # fold stored paths into isotropic noise
+
+        d = z.to(self.paths.dtype).clone()
+
+        for path, cd in zip(self.paths[:generation], self.c_d):
+            proj = einsum(d, path, 'n d, d -> n')
+            d.mul_(1. - cd).add_(einsum(proj, path, 'n, d -> n d'), alpha = cd)
+
+        return d
+
+    @torch.no_grad()
+    def update_(self, y_selected, y_mean, z_mean, weights, h_sigma, generation):
+        self.paths.mul_(1. - rearrange(self.c_c, 'm -> m 1'))
+        self.paths.add_(einsum(self.sqrt_cc, z_mean, 'm, d -> m d'))
+
+COVARIANCE_CLASSES: dict[CovarianceType, type[_Covariance]] = dict(
+    full = _FullCovariance,
+    sep = _SepCovariance,
+    lm = _LMCovariance
+)
+
+# state
+
 class _CMAState:
     def __init__(
         self,
@@ -45,7 +255,8 @@ class _CMAState:
         *,
         freeze_base,
         lora_rank,
-        sep_cma,
+        covariance: CovarianceType,
+        lm_num_paths,
         mirror_sampling,
         population_size,
         noise_scale,
@@ -59,7 +270,8 @@ class _CMAState:
 
         self.lora_rank = lora_rank
         self.freeze_base = freeze_base
-        self.sep_cma = sep_cma
+        self.covariance = covariance
+        self.sep_cma = covariance == 'sep'
         self.noise_dtype = noise_dtype
         self.sigma_clamp_range = sigma_clamp_range
         self.anchored_weight_decay_rate = anchored_weight_decay_rate
@@ -68,8 +280,7 @@ class _CMAState:
         self.param_slices = dict()
 
         for name in self.param_names:
-            m, n = self.param_shapes[name]
-            size = lora_rank * (m + n) if exists(lora_rank) else m * n
+            size = param_dim(self.param_shapes[name], lora_rank)
             self.param_slices[name] = (self.dim, self.dim + size)
             self.dim += size
 
@@ -88,13 +299,6 @@ class _CMAState:
                 for name, param in self.base_params.items()
             }
 
-        self.mean = torch.zeros(self.dim, device = device)
-        self.C = torch.ones(self.dim, device = device) if sep_cma else torch.eye(self.dim, device = device)
-        self.B = None if sep_cma else torch.eye(self.dim, device = device)
-        self.D = None if sep_cma else torch.ones(self.dim, device = device)
-        self.pc = torch.zeros(self.dim, device = device)
-        self.ps = torch.zeros(self.dim, device = device)
-
         self.mirror_sampling = mirror_sampling
 
         assert population_size >= 2
@@ -109,16 +313,20 @@ class _CMAState:
 
         dim = self.dim
 
-        self.c_sigma = (self.mu_eff + 2.) / (dim + self.mu_eff + 5.)
+        cov_cls = COVARIANCE_CLASSES[covariance]
+        self.cov = cov_cls(
+            dim = dim,
+            mu_eff = self.mu_eff,
+            population_size = population_size,
+            device = device,
+            lm_num_paths = lm_num_paths
+        )
+
+        self.mean = torch.zeros(dim, device = device)
+        self.ps = torch.zeros(dim, device = device)
+
+        self.c_sigma = self.cov.c_sigma
         self.d_sigma = 1. + 2. * max(0., sqrt((self.mu_eff - 1.) / (dim + 1.)) - 1.) + self.c_sigma
-        self.c_c = (4. + self.mu_eff / dim) / (dim + 4. + 2. * self.mu_eff / dim)
-        self.c_1 = 2. / ((dim + 1.3) ** 2 + self.mu_eff)
-        self.c_mu = min(1. - self.c_1, 2. * (self.mu_eff - 2. + 1. / self.mu_eff) / ((dim + 2.) ** 2 + self.mu_eff))
-
-        if sep_cma:
-            self.c_1 = min(1., self.c_1 * (dim + 1.5) / 3.)
-            self.c_mu = min(1. - self.c_1, self.c_mu * (dim + 1.5) / 3.)
-
         self.chi_n = sqrt(dim) * (1. - 1. / (4. * dim) + 1. / (21. * dim ** 2))
 
         # noise scale is the initial std of the induced weight delta
@@ -127,14 +335,27 @@ class _CMAState:
         self.sigma = sqrt(noise_scale) if exists(lora_rank) else noise_scale
 
         self.generation = 0
-        self._eigen_generation = 0
-        c_cov = self.c_1 + self.c_mu
-        self.eigen_interval = max(1, int(1. / (10. * dim * c_cov))) if (not sep_cma and c_cov > 0.) else 1
         self._update = None
 
     @property
+    def C(self):
+        return self.cov.C
+
+    @property
+    def B(self):
+        return self.cov.B
+
+    @property
+    def D(self):
+        return self.cov.D
+
+    @property
+    def pc(self):
+        return self.cov.pc
+
+    @property
     def covariance_numel(self):
-        return self.dim if self.sep_cma else self.dim ** 2
+        return self.cov.numel
 
     @property
     def should_mirror_sample(self):
@@ -149,24 +370,9 @@ class _CMAState:
         return self.mean.count_nonzero().item() > 0
 
     def to_device_(self):
-        state = dict(mean = self.mean, C = self.C, pc = self.pc, ps = self.ps, weights = self.weights)
-
-        if not self.sep_cma:
-            state['B'] = self.B
-            state['D'] = self.D
-
-        state = tree_map_tensor_to_device(state, self.strategy.cma_device)
-
-        for name, value in state.items():
-            setattr(self, name, value)
-
-    @torch.no_grad()
-    def _update_eigensystem_(self):
-        C = 0.5 * (self.C + self.C.T)
-        eigenvalues, eigenvectors = torch.linalg.eigh(C)
-        self.D.copy_(eigenvalues.clamp(min = 1e-14).sqrt())
-        self.B.copy_(eigenvectors)
-        self._eigen_generation = self.generation
+        device = self.strategy.cma_device
+        _move_attrs_to_device_(self, ('mean', 'ps', 'weights'), device)
+        self.cov.to_device_(device)
 
     @torch.no_grad()
     def decode_(self, vec):
@@ -222,13 +428,7 @@ class _CMAState:
         else:
             z = self.sample_noise_((num_samples, self.dim), generator)
 
-        if self.sep_cma:
-            y = z * self.C.sqrt()
-        else:
-            # C = B diag(D ** 2) B^T, cached and refreshed every eigen_interval generations
-
-            y = einsum(z * self.D, self.B, 'n k, d k -> n d')
-
+        y = self.cov.transform(z, self.generation)
         x = self.mean + self.sigma * y
 
         return x, z, y
@@ -254,44 +454,22 @@ class _CMAState:
 
         new_mean = self.mean + self.sigma * y_mean
 
-        # sigma path: C^{-1/2} y_w = B z_w (coordinate space, invariant to eigenvector sign flips)
+        # cumulative step-size adaptation (CSA)
 
-        z_step = z_mean if self.sep_cma else einsum(self.B, z_mean, 'd k, k -> d')
+        z_step = self.cov.z_step(z_mean)
         ps = (1. - self.c_sigma) * self.ps + sqrt(self.c_sigma * (2. - self.c_sigma) * self.mu_eff) * z_step
         ps_norm = cast_item(ps.norm())
 
         self.ps.copy_(ps)
-
         self.sigma *= exp((self.c_sigma / self.d_sigma) * (ps_norm / self.chi_n - 1.))
 
-        # covariance path
+        # covariance update
 
         generation = self.generation + 1
         h_sigma = ps_norm / sqrt(1. - (1. - self.c_sigma) ** (2. * generation)) < (1.4 + 2. / (self.dim + 1.)) * self.chi_n
         h_sigma = float(h_sigma)
 
-        pc = (1. - self.c_c) * self.pc + h_sigma * sqrt(self.c_c * (2. - self.c_c) * self.mu_eff) * y_mean
-        self.pc.copy_(pc)
-
-        if self.sep_cma:
-            rank_mu = einsum(weights, y_selected.square(), 'p, p d -> d')
-
-            C = (
-                (1. - self.c_1 - self.c_mu) * self.C
-                + self.c_1 * (pc.square() + (1. - h_sigma) * self.c_c * (2. - self.c_c) * self.C)
-                + self.c_mu * rank_mu
-            )
-            self.C.copy_(C.clamp(min = 1e-14))
-        else:
-            rank_one = einsum(pc, pc, 'i, j -> i j')
-            rank_mu = einsum(weights, y_selected, y_selected, 'p, p i, p j -> i j')
-
-            C = (
-                (1. - self.c_1 - self.c_mu) * self.C
-                + self.c_1 * (rank_one + (1. - h_sigma) * self.c_c * (2. - self.c_c) * self.C)
-                + self.c_mu * rank_mu
-            )
-            self.C.copy_(0.5 * (C + C.T))
+        self.cov.update_(y_selected, y_mean, z_mean, weights, h_sigma, generation)
 
         self.mean.copy_(new_mean)
 
@@ -308,11 +486,7 @@ class _CMAState:
 
         min_sigma, max_sigma = self.sigma_clamp_range
         self.sigma = min(max(self.sigma, min_sigma), max_sigma)
-
         self.generation = generation
-
-        if not self.sep_cma and (self.generation - self._eigen_generation) >= self.eigen_interval:
-            self._update_eigensystem_()
 
     @torch.no_grad()
     def add_to_base_(self, name, delta):
@@ -326,26 +500,25 @@ class _CMAState:
         base.add_(delta.to(base.device))
 
     @torch.no_grad()
-    def commit_(self):
-        if not exists(self._update):
-            return
-
-        for name, delta in self._update.items():
-            self.add_to_base_(name, delta)
-
-        self._update = None
-        self.mean.zero_()
-        self.set_model_to_(self.mean)
-
-    @torch.no_grad()
-    def merge_mean_into_base_(self):
-        deltas = self.decode_(self.mean)
-
+    def _apply_deltas_and_reset_(self, deltas):
         for name, delta in deltas.items():
             self.add_to_base_(name, delta)
 
         self.mean.zero_()
         self.set_model_to_(self.mean)
+
+    @torch.no_grad()
+    def commit_(self):
+        if not exists(self._update):
+            return
+
+        update = self._update
+        self._update = None
+        self._apply_deltas_and_reset_(update)
+
+    @torch.no_grad()
+    def merge_mean_into_base_(self):
+        self._apply_deltas_and_reset_(self.decode_(self.mean))
 
     @torch.no_grad()
     def set_init_anchor_(self, model_or_state = None):
@@ -372,6 +545,8 @@ class _CMAState:
 
         self.mean.zero_()
 
+# strategy
+
 class CMAEvoStrategy(EvolutionStrategy):
 
     @beartype
@@ -389,7 +564,9 @@ class CMAEvoStrategy(EvolutionStrategy):
         merge_every: int | None = None,  # fold mean into base every n generations
         anchored_weight_decay_rate = 0.,  # Anchored Weight Decay (AWD) - pulls the base toward its init snapshot
         mirror_sampling = True,
-        sep_cma = False,  # diagonal covariance: O(dim) memory, no eigendecomposition
+        covariance: CovarianceType | None = None,  # 'full', 'sep' (diagonal), or 'lm' (LM-MA-ES)
+        sep_cma = False,                           # shorthand for covariance = 'sep'
+        lm_num_paths: int | None = None,           # number of evolution paths for 'lm'
         params_to_optimize: dict[str, ParametersToOptimize] | ParametersToOptimize | None = None,
         rollout_fixed_seed = True,
         transform_fitness: Callable = identity,
@@ -448,7 +625,18 @@ class CMAEvoStrategy(EvolutionStrategy):
         if exists(lora_rank):
             assert lora_rank >= 1, 'lora_rank must be >= 1 or None'
 
-        # resolve scopes
+        # covariance mode
+
+        if sep_cma:
+            assert not exists(covariance) or covariance == 'sep', f'sep_cma=True conflicts with covariance="{covariance}"'
+            covariance = 'sep'
+
+        covariance = default(covariance, 'full')
+        self.covariance = covariance
+        self.sep_cma = covariance == 'sep'
+        self.lm_num_paths = lm_num_paths
+
+        # resolve scopes (2D weight matrices only)
 
         self.scopes = None
         self.scope_names = None
@@ -458,19 +646,15 @@ class CMAEvoStrategy(EvolutionStrategy):
             all_names = set()
 
             for scope_name, scope_params in params_to_optimize.items():
-                resolved = self._resolve_params_to_names(scope_params)
-                resolved = {name for name in resolved if self._named_parameters[name].ndim == 2}
+                resolved = self._filter_2d_names(self._resolve_params_to_names(scope_params))
                 assert resolved, f'nothing to optimize in scope {scope_name}'
                 self.scopes[scope_name] = resolved
                 all_names |= resolved
 
             self.scope_names = list(self.scopes)
         else:
-            if not exists(params_to_optimize):
-                all_names = {name for name, param in self._named_parameters.items() if param.ndim == 2}
-            else:
-                all_names = self._resolve_params_to_names(params_to_optimize)
-                all_names = {name for name in all_names if self._named_parameters[name].ndim == 2}
+            raw_names = self._named_parameters if not exists(params_to_optimize) else self._resolve_params_to_names(params_to_optimize)
+            all_names = self._filter_2d_names(raw_names)
 
         assert all_names, 'nothing to optimize'
 
@@ -485,11 +669,7 @@ class CMAEvoStrategy(EvolutionStrategy):
 
         # dimensions
 
-        def param_dim(name):
-            m, n = self.param_shapes[name]
-            return lora_rank * (m + n) if exists(lora_rank) else m * n
-
-        total_dim = sum(param_dim(name) for name in all_names)
+        total_dim = sum(param_dim(self.param_shapes[name], lora_rank) for name in all_names)
 
         if not exists(population_size):
             population_size = 4 + int(3 * log(total_dim))
@@ -506,7 +686,6 @@ class CMAEvoStrategy(EvolutionStrategy):
         self.lora_rank = lora_rank
         self.freeze_base = freeze_base
         self.merge_every = merge_every
-        self.sep_cma = sep_cma
 
         if exists(merge_every):
             assert freeze_base, 'merge_every requires freeze_base=True'
@@ -540,7 +719,10 @@ class CMAEvoStrategy(EvolutionStrategy):
         self.checkpoint_folder = Path(checkpoint_path)
         self.checkpoint_folder.mkdir(parents = True, exist_ok = True)
 
-        self.print(f'cma-es | dim: {self.default_state.dim} | covariance: {self.default_state.covariance_numel}')
+        self.print(f'cma-es ({self.covariance}) | dim: {self.default_state.dim} | covariance: {self.default_state.covariance_numel}')
+
+    def _filter_2d_names(self, names):
+        return {name for name in names if self._named_parameters[name].ndim == 2}
 
     @property
     def dim(self):
@@ -587,7 +769,7 @@ class CMAEvoStrategy(EvolutionStrategy):
         return self.default_state.generation
 
     def _get_state(self, param_names):
-        names = tuple(sorted(name for name in param_names if self._named_parameters[name].ndim == 2))
+        names = tuple(sorted(self._filter_2d_names(param_names)))
         assert names, 'nothing to optimize'
 
         if names not in self._states:
@@ -596,7 +778,8 @@ class CMAEvoStrategy(EvolutionStrategy):
                 names,
                 freeze_base = self.freeze_base,
                 lora_rank = self.lora_rank,
-                sep_cma = self.sep_cma,
+                covariance = self.covariance,
+                lm_num_paths = self.lm_num_paths,
                 mirror_sampling = self._mirror_sampling,
                 population_size = self.population_size,
                 noise_scale = self.noise_scale,

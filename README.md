@@ -91,7 +91,7 @@ cma = CMAEvoStrategy(
 cma()
 ```
 
-Pass `sep_cma = True` for diagonal covariance. `params_to_optimize` accepts the same scopes as `EvoStrategy`; pass `scope = 'name'` to update one scope at a time. 1D parameters such as biases are skipped.
+Pass `covariance = 'lm'` for [LM-MA-ES](https://arxiv.org/abs/1705.06693) (`O(dim * log(dim))` time and memory, rotation invariant, no eigendecomposition; customize path count with `lm_num_paths`), or `covariance = 'sep'` / `sep_cma = True` for diagonal covariance. `params_to_optimize` accepts the same scopes as `EvoStrategy`; pass `scope = 'name'` to update one scope at a time. 1D parameters such as biases are skipped.
 
 Set `merge_every = N` with `freeze_base = True` to fold the current residual into the base every `N` generations. Mirror sampling is skipped automatically on the first generation after a merge.
 
@@ -248,6 +248,20 @@ Special thanks to [Pollen Robotics 🤗](https://www.pollen-robotics.com/) for t
     pages     = {373--380},
     year      = {2014},
     doi       = {10.1145/2576768.2598258}
+}
+```
+
+```bibtex
+@article{loshchilov2019large,
+    title   = {Large Scale Black-Box Optimization by Limited-Memory Matrix Adaptation},
+    author  = {Ilya Loshchilov and Tobias Glasmachers and Hans-Georg Beyer},
+    journal = {IEEE Transactions on Evolutionary Computation},
+    year    = {2019},
+    volume  = {23},
+    number  = {2},
+    pages   = {353--358},
+    doi     = {10.1109/TEVC.2018.2855049},
+    url     = {https://arxiv.org/abs/1705.06693}
 }
 ```
 
